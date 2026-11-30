@@ -11,13 +11,13 @@ use crate::popups::OpenPopup;
 use crate::settings::DiffScope;
 use crate::sidebar::session_key;
 use gpui_kit::component::{
-    button::{Button, ButtonVariants as _},
     diff::{
-        Diff, DiffChangeIndicator, DiffFileStatus, DiffHoverHighlight, DiffHunkSeparator, DiffMode,
+        Diff, DiffAnnotation, DiffChangeIndicator, DiffFileStatus, DiffHoverHighlight,
+        DiffHunkSeparator, DiffMode,
     },
     h_flex,
     scroll::ScrollableElement as _,
-    v_flex, ActiveTheme as _, Icon, IconName, Sizable as _,
+    v_flex, ActiveTheme as _, Icon, IconName,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use std::cell::RefCell;
@@ -39,6 +39,39 @@ struct StickyDiffLayer {
     expanded: Vec<bool>,
     build_sticky: StickyHeaderBuilder,
     sticky_el: Option<AnyElement>,
+    scrollbar_track: Hsla,
+    scrollbar_thumb: Hsla,
+    scrollbar_thumb_hover: Hsla,
+}
+
+/// Forces `ScrollbarMode::Always` only while `Diff` prepaints/paints so the horizontal
+/// scrollbar stays visible when lines overflow, even when the OS auto-hides scrollbars.
+fn with_always_visible_scrollbars<R>(
+    track: Hsla,
+    thumb: Hsla,
+    thumb_hover: Hsla,
+    cx: &mut App,
+    f: impl FnOnce(&mut App) -> R,
+) -> R {
+    let prev = gpui_kit::base::Theme::global(cx).scrollbar.clone();
+    {
+        let styles = prev
+            .styles()
+            .clone()
+            .track(move |s| s.bg(track))
+            .track_hover(move |s| s.bg(track))
+            .track_active(move |s| s.bg(track))
+            .thumb(move |s| s.bg(thumb))
+            .thumb_hover(move |s| s.bg(thumb_hover))
+            .thumb_active(move |s| s.bg(thumb_hover));
+        gpui_kit::base::Theme::global_mut(cx).scrollbar = prev
+            .clone()
+            .with_mode(gpui_kit::base::ScrollbarMode::Always)
+            .with_styles(styles);
+    }
+    let out = f(cx);
+    gpui_kit::base::Theme::global_mut(cx).scrollbar = prev;
+    out
 }
 
 impl IntoElement for StickyDiffLayer {
@@ -80,7 +113,13 @@ impl Element for StickyDiffLayer {
         cx: &mut App,
     ) {
         self.tracker.borrow_mut().frame_headers.clear();
-        self.child.prepaint(window, cx);
+        with_always_visible_scrollbars(
+            self.scrollbar_track,
+            self.scrollbar_thumb,
+            self.scrollbar_thumb_hover,
+            cx,
+            |cx| self.child.prepaint(window, cx),
+        );
         let py1 = f32::from(window.rem_size()) * 0.25;
         let next = {
             let mut tr = self.tracker.borrow_mut();
@@ -123,7 +162,13 @@ impl Element for StickyDiffLayer {
         window: &mut Window,
         cx: &mut App,
     ) {
-        self.child.paint(window, cx);
+        with_always_visible_scrollbars(
+            self.scrollbar_track,
+            self.scrollbar_thumb,
+            self.scrollbar_thumb_hover,
+            cx,
+            |cx| self.child.paint(window, cx),
+        );
         if let Some(el) = &mut self.sticky_el {
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
                 el.paint(window, cx);
@@ -1183,7 +1228,7 @@ impl PaApp {
 
     pub(crate) fn render_diff_body(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let p = self.palette();
-        let header_visible_w = (self.right_column_width(window) - 52.).max(180.);
+        let header_visible_w = (self.right_column_width(window) - 24.).max(180.);
         match self.diff_model.status() {
             DiffViewStatus::Ready => {
                 #[derive(Clone, Copy)]
@@ -1403,48 +1448,82 @@ impl PaApp {
                 let tracker_layer = self.diff_model.sticky_tracker();
                 let tracker_hdr = self.diff_model.sticky_tracker();
                 let tracker_hover = self.diff_model.sticky_tracker();
+                let diff_state_inline = self.diff_state.clone();
                 let diff_state_sticky = self.diff_state.clone();
                 let app_inline = app_entity.clone();
                 let app_sticky = app_entity.clone();
                 let window_surface = p.window_surface;
+                let file_annotations: Vec<DiffAnnotation> = summaries
+                    .iter()
+                    .enumerate()
+                    .map(|(ix, s)| DiffAnnotation::file(("diff-file-hdr", ix), s.path.clone()))
+                    .collect();
 
+                // Hide gpui-component's built-in file header (which renders a separate ghost
+                // chevron Button with its own hover state) and render a single unified row per
+                // file via file annotations so the chevron and filename share one hover state.
                 let diff_el = Diff::new(&self.diff_state)
                     .border_0()
                     .bg(window_surface)
+                    .header_visible(false)
                     .soft_wrap(self.settings.diff_wrap)
                     .hover_highlight(DiffHoverHighlight::Line)
                     .change_indicator(DiffChangeIndicator::Bars)
                     .hunk_separator(DiffHunkSeparator::LineInfo)
+                    .annotations(file_annotations)
                     .on_line_hover(move |pos, _, _| {
                         let hovered = pos.and_then(|pos| {
                             path_to_ix.get(pos.path().as_ref()).copied()
                         });
                         tracker_hover.borrow_mut().hovered_file = hovered;
                     })
-                    .header(move |file, _, _| {
-                        let path = file.path().clone();
+                    .render_annotation(move |annotation, _, cx| {
+                        let path = annotation.path().clone();
                         let meta = file_meta_inline.get(path.as_ref()).copied();
-                        let inner = build_inline(
-                            path.as_ref(),
-                            file.original_path().map(|p| p.as_ref()),
-                            file.modified_path().map(|p| p.as_ref()),
-                            file.status(),
-                            file.additions(),
-                            file.deletions(),
-                            file.is_binary(),
-                            meta,
-                        );
+                        let ds = diff_state_inline.read(cx);
+                        let collapsed = ds.is_file_collapsed(path.as_ref());
+                        let file = meta
+                            .and_then(|m| ds.files().get(m.file_ix))
+                            .or_else(|| ds.files().iter().find(|f| f.path() == &path));
+                        let inner = match file {
+                            Some(file) => build_inline(
+                                path.as_ref(),
+                                file.original_path().map(|p| p.as_ref()),
+                                file.modified_path().map(|p| p.as_ref()),
+                                file.status(),
+                                file.additions(),
+                                file.deletions(),
+                                file.is_binary(),
+                                meta,
+                            ),
+                            None => build_inline(
+                                path.as_ref(),
+                                None,
+                                None,
+                                DiffFileStatus::Modified,
+                                0,
+                                0,
+                                false,
+                                meta,
+                            ),
+                        };
                         let app_click = app_inline.clone();
                         let path_click = path.clone();
                         let tracker_row = tracker_hdr.clone();
                         let file_ix = meta.map(|m| m.file_ix);
+                        let chevron = if collapsed {
+                            IconName::ChevronRight
+                        } else {
+                            IconName::ChevronDown
+                        };
 
-                        h_flex()
+                        let row = h_flex()
                             .relative()
                             .w(px(header_visible_w))
                             .min_w_0()
-                            .px(px(4.))
+                            .px(px(6.))
                             .py(px(3.))
+                            .gap(px(6.))
                             .rounded(px(5.))
                             .items_center()
                             .cursor_pointer()
@@ -1455,6 +1534,12 @@ impl PaApp {
                                     this.toggle_diff_file_collapsed(path_click.as_ref(), cx);
                                 });
                             })
+                            .child(
+                                Icon::new(chevron)
+                                    .size(px(14.))
+                                    .text_color(quiet_ink)
+                                    .flex_shrink_0(),
+                            )
                             .child(inner)
                             .when_some(file_ix, |row, ix| {
                                 row.child(
@@ -1474,7 +1559,16 @@ impl PaApp {
                                     .absolute()
                                     .size_full(),
                                 )
-                            })
+                            });
+
+                        // Negate annotation_elements' built-in px_3/py_3 padding and muted bg.
+                        div()
+                            .mx(rems(-0.75))
+                            .my(rems(-0.75))
+                            .bg(window_surface)
+                            .px(px(6.))
+                            .py_1()
+                            .child(row)
                     })
                     .size_full()
                     .into_any_element();
@@ -1494,8 +1588,6 @@ impl PaApp {
                         meta,
                     );
                     let border = cx.theme().border;
-                    let app_btn = app_sticky.clone();
-                    let path_btn = path.clone();
                     let app_row = app_sticky.clone();
                     let path_row = path.clone();
 
@@ -1507,45 +1599,32 @@ impl PaApp {
                             .border_b_1()
                             .border_color(border)
                             .block_mouse_except_scroll()
+                            .px(px(6.))
+                            .py_1()
                             .child(
                                 h_flex()
-                                    .w_full()
+                                    .w(px(header_visible_w))
                                     .min_w_0()
-                                    .pl_1()
-                                    .pr_3()
-                                    .py_1()
-                                    .gap_1()
+                                    .px(px(6.))
+                                    .py(px(3.))
+                                    .gap(px(6.))
+                                    .rounded(px(5.))
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(row_hover))
+                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        app_row.update(cx, |this, cx| {
+                                            this.collapse_sticky_diff_file(path_row.as_ref(), cx);
+                                        });
+                                    })
                                     .child(
-                                        Button::new("sticky-collapse-file")
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(IconName::ChevronDown)
-                                            .on_click(move |_, _, cx| {
-                                                app_btn.update(cx, |this, cx| {
-                                                    this.collapse_sticky_diff_file(path_btn.as_ref(), cx);
-                                                });
-                                            }),
+                                        Icon::new(IconName::ChevronDown)
+                                            .size(px(14.))
+                                            .text_color(quiet_ink)
+                                            .flex_shrink_0(),
                                     )
-                                    .child(
-                                        div().flex_1().min_w_0().child(
-                                            h_flex()
-                                                .w(px(header_visible_w))
-                                                .min_w_0()
-                                                .px(px(4.))
-                                                .py(px(3.))
-                                                .rounded(px(5.))
-                                                .items_center()
-                                                .cursor_pointer()
-                                                .hover(move |s| s.bg(row_hover))
-                                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                                    cx.stop_propagation();
-                                                    app_row.update(cx, |this, cx| {
-                                                        this.collapse_sticky_diff_file(path_row.as_ref(), cx);
-                                                    });
-                                                })
-                                                .child(inner),
-                                        ),
-                                    ),
+                                    .child(inner),
                             )
                             .into_any_element(),
                     )
@@ -1562,6 +1641,9 @@ impl PaApp {
                         expanded: expanded_flags,
                         build_sticky,
                         sticky_el: None,
+                        scrollbar_track: p.sidebar_group_surface,
+                        scrollbar_thumb: p.quiet_ink.opacity(0.45),
+                        scrollbar_thumb_hover: p.quiet_ink.opacity(0.75),
                     })
                     .into_any_element()
             }
